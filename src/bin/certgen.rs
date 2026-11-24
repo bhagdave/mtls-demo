@@ -4,12 +4,17 @@
 //!                             (defaults to client-1 client-2 client-3),
 //!                             plus an "intruder" signed by a different CA
 //!   certgen add NAME          issue one more client cert from the existing CA
+//!   certgen token NAME [TTL]  single-use enrolment token so a client can
+//!                             generate its own key and get it signed
+//!                             (default TTL 600s)
 
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use mtls_demo::CERT_DIR;
+use mtls_demo::{
+    CERT_DIR, TokenRecord, hash_token, load_tokens, new_token, now_secs, save_tokens, valid_name,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -30,8 +35,39 @@ fn main() -> Result<()> {
             Some(name) => add(name),
             None => bail!("usage: certgen add NAME"),
         },
-        _ => bail!("usage: certgen init [NAME ...] | certgen add NAME"),
+        Some("token") => {
+            let Some(name) = args.get(1) else {
+                bail!("usage: certgen token NAME [TTL_SECS]")
+            };
+            let ttl: u64 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(600);
+            token(name, ttl)
+        }
+        _ => bail!(
+            "usage: certgen init [NAME ...] | certgen add NAME | certgen token NAME [TTL_SECS]"
+        ),
     }
+}
+
+/// Create a single-use enrolment token bound to one client name.
+fn token(name: &str, ttl: u64) -> Result<()> {
+    if !valid_name(name) {
+        bail!("client names may only contain letters, digits, '-' and '_'");
+    }
+    let token = new_token()?;
+    let mut tokens = load_tokens()?;
+    // Drop expired/used entries so the file doesn't grow forever.
+    let now = now_secs();
+    tokens.retain(|t| !t.used && t.expires > now);
+    tokens.push(TokenRecord {
+        hash: hash_token(&token),
+        name: name.to_string(),
+        expires: now + ttl,
+        used: false,
+    });
+    save_tokens(&tokens)?;
+    eprintln!("enrolment token for {name} (single use, expires in {ttl}s):");
+    println!("{token}");
+    Ok(())
 }
 
 fn init(names: &[String]) -> Result<()> {
