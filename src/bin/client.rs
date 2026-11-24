@@ -1,0 +1,109 @@
+//! mTLS client.
+//!
+//!   client NAME [--addr HOST:PORT] [--hold SECS] [MESSAGE ...]
+//!   client --no-cert [--addr HOST:PORT]      (should be rejected)
+//!
+//! Loads certs/clients/NAME.pem + .key, verifies the server against
+//! certs/ca.pem, sends each MESSAGE (or lines from stdin if none), then
+//! asks the server who is online.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use mtls_demo::{CERT_DIR, load_certs, load_key, load_roots};
+use rustls::ClientConfig;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let mut addr = "127.0.0.1:8443".to_string();
+    let mut name: Option<String> = None;
+    let mut no_cert = false;
+    let mut hold = 0u64;
+    let mut messages = Vec::new();
+
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--addr" => addr = args.next().context("--addr needs a value")?,
+            "--hold" => hold = args.next().context("--hold needs seconds")?.parse()?,
+            "--no-cert" => no_cert = true,
+            _ if name.is_none() && !no_cert => name = Some(a),
+            _ => messages.push(a),
+        }
+    }
+
+    let roots = load_roots(format!("{CERT_DIR}/ca.pem"))?;
+    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let config = if no_cert {
+        builder.with_no_client_auth()
+    } else {
+        let Some(name) = &name else {
+            bail!("usage: client NAME [--addr HOST:PORT] [--hold SECS] [MESSAGE ...]")
+        };
+        builder.with_client_auth_cert(
+            load_certs(format!("{CERT_DIR}/clients/{name}.pem"))?,
+            load_key(format!("{CERT_DIR}/clients/{name}.key"))?,
+        )?
+    };
+    let connector = TlsConnector::from(Arc::new(config));
+
+    // Must match a SAN on the server cert.
+    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr).to_string();
+    let server_name = ServerName::try_from(host)?;
+
+    let tcp = TcpStream::connect(&addr).await?;
+    let tls = connector.connect(server_name, tcp).await.context("TLS handshake")?;
+    let (reader, mut writer) = tokio::io::split(tls);
+    let mut lines = BufReader::new(reader).lines();
+
+    // With TLS 1.3 the server checks the client cert after the client thinks
+    // the handshake is done, so a rejection shows up on the first read.
+    let welcome = lines
+        .next_line()
+        .await
+        .context("server rejected us")?
+        .context("server closed the connection (client certificate rejected?)")?;
+    println!("< {welcome}");
+
+    if messages.is_empty() {
+        let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+        while let Some(line) = stdin.next_line().await? {
+            send(&mut writer, &mut lines, &line).await?;
+        }
+    } else {
+        for m in &messages {
+            send(&mut writer, &mut lines, m).await?;
+        }
+        if hold > 0 {
+            tokio::time::sleep(Duration::from_secs(hold)).await;
+        }
+        send(&mut writer, &mut lines, "who").await?;
+    }
+    writer.shutdown().await?; // sends TLS close_notify
+    Ok(())
+}
+
+async fn send<W, R>(writer: &mut W, lines: &mut tokio::io::Lines<R>, msg: &str) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    writer.write_all(format!("{msg}\n").as_bytes()).await?;
+    match lines.next_line().await? {
+        Some(reply) => println!("< {reply}"),
+        None => bail!("server closed the connection"),
+    }
+    Ok(())
+}

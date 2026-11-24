@@ -1,0 +1,12 @@
+[package]
+name = "mtls-demo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+rcgen = { version = "0.14.10", features = ["x509-parser"] }
+rustls = "0.23.46"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = "0.26.6"
+x509-parser = "0.18.1"
