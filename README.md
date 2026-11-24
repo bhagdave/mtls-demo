@@ -6,9 +6,9 @@ with `rcgen` to generate the PKI.
 
 ```
 src/lib.rs           PEM loading + CN extraction (shared)
-src/bin/certgen.rs   creates the CA, server cert and client certs
-src/bin/server.rs    mTLS server (requires a valid client cert)
-src/bin/client.rs    mTLS client
+src/bin/certgen.rs   creates the CA, server and client certs, enrolment tokens
+src/bin/server.rs    mTLS server (valid client cert, or enrol with a token)
+src/bin/client.rs    mTLS client, plus keygen/enrol
 ```
 
 ## Quick start
@@ -46,6 +46,56 @@ cargo run -q --bin client -- client-3 "hello"
 To test across machines, start the server with `server 0.0.0.0:8443` and add
 the server's hostname/IP to the SAN list in `certgen.rs`, then re-run `init`
 and copy `certs/ca.pem` plus that client's `.pem`/`.key` to the other machine.
+
+## Self-enrolment (clients generate their own keys)
+
+Instead of `certgen add`, a client can create its own key pair and get it
+signed using a single-use token. The private key never leaves the client.
+
+```sh
+# admin, on the server machine: token bound to one name, default 10 min
+cargo run -q --bin certgen -- token laptop          # optional TTL: token laptop 3600
+
+# on the client machine (needs certs/ca.pem to verify the server)
+cargo run -q --bin client -- keygen laptop          # optional: enrol does it if needed
+cargo run -q --bin client -- enrol laptop <TOKEN> [--addr host:8443]
+cargo run -q --bin client -- laptop                 # now a normal mTLS client
+```
+
+To renew, issue a fresh token and run `enrol` again: it reuses the existing key.
+
+How it works:
+
+1. `certgen token` stores **only the SHA-256 hash** of the token in
+   `certs/tokens.txt`, with the bound name, an expiry time and a used flag.
+2. The server's verifier uses `.allow_unauthenticated()`. A connection *with*
+   a client cert must still chain to the CA. A connection *without* one gets
+   an `enrol-only` banner and can do nothing except send
+   `enrol <name> <token>` + a CSR. The client still verifies the server
+   against `ca.pem`, so a fake server can't harvest tokens.
+3. The server parses the CSR (rcgen checks its signature, which proves the
+   client holds the private key). Then, under a lock, it checks the token
+   (known, unused, unexpired, bound to *this* name) and marks it used.
+4. It signs a certificate using **only the CSR's public key**. The CN,
+   ClientAuth EKU, 90-day validity and absence of CA/SAN extensions are all
+   set by the server, so a CSR asking for `CN=admin` or `CA:TRUE` still
+   gets a plain client cert for the token's name. A copy goes to `certs/issued/`.
+5. The client gets a generic `enrolment refused` on any failure. The real
+   reason is only in the server log.
+
+| Test | Result |
+|---|---|
+| keygen → enrol → connect | works |
+| same token twice | refused (`token already used`) |
+| tablet's token presented as `phone` | refused, and the token is *not* burned |
+| expired token / made-up token / tampered CSR | refused |
+| CSR asking for `CN=admin`, `CA:TRUE`, server SAN | issued as `CN=sneaky`, ClientAuth only |
+| 5 simultaneous enrolments with one token | exactly 1 cert issued |
+| `client --no-cert hi` | fails immediately: enrolment-only connection |
+
+**Production caveat:** the server now holds `ca.key`. In a real system put
+signing behind a separate small service (or `step-ca`), use an intermediate
+CA rather than the root, and deliver tokens out of band.
 
 ## How it works
 
